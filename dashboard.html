@@ -61,6 +61,16 @@
   .week-summary .metric.resp { border-left-color: #378ADD; }
   .week-summary .metric-val  { font-size: 22px; }
 
+  /* ── Camino export ── */
+  .cam-help { font-size: 13px; color: #666; line-height: 1.6; margin-bottom: 0.75rem; }
+  .cam-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; margin-bottom: 0.6rem; font-size: 13px; }
+  .cam-row input[type=number], .cam-row input[type=text] { padding: 0.4rem 0.6rem; border: 1px solid #ddd; border-radius: 8px; font-size: 13px; font-family: inherit; }
+  .cam-row input[type=number] { width: 80px; }
+  .cam-warn { font-size: 12px; color: #712B13; background: #fdf0ee; border-radius: 8px; padding: 0.5rem 0.75rem; margin-top: 0.5rem; }
+  .cam-ok { font-size: 12px; color: #085041; background: #e8f7f2; border-radius: 8px; padding: 0.5rem 0.75rem; margin-top: 0.5rem; }
+  .student-table select { max-width: 240px; }
+  .dup { outline: 2px solid #D85A30; }
+
   @media (max-width: 560px) { .metrics { grid-template-columns: repeat(2,1fr); } .week-summary { grid-template-columns: repeat(2,1fr); } }
 </style>
 </head>
@@ -92,6 +102,7 @@
     <div class="tab" onclick="showTab('students',this)">By student</div>
     <div class="tab" onclick="showTab('weeks',this)">By week</div>
     <div class="tab" onclick="showTab('comments',this)">Comments</div>
+    <div class="tab" onclick="showTab('camino',this)">Camino grades</div>
   </div>
 
   <div id="tab-overview">
@@ -133,6 +144,35 @@
       <div id="commentsList"></div>
     </div>
   </div>
+  <div id="tab-camino" style="display:none;">
+    <div class="card">
+      <div class="card-title">1 · Your Camino gradebook</div>
+      <div class="cam-help">In Camino, open <b>Grades → Export → Export Entire Gradebook</b>, then choose that CSV file here. The file stays in this browser; nothing is sent anywhere.</div>
+      <input type="file" id="camFile" accept=".csv,text/csv" onchange="camLoad(event)">
+      <div id="camFileInfo" class="cam-help" style="margin-top:0.5rem;"></div>
+    </div>
+    <div class="card" id="camStep2" style="display:none;">
+      <div class="card-title">2 · What to fill in</div>
+      <div class="cam-row">Camino assignment:
+        <select id="camCol" onchange="camColChange()"></select>
+        <input type="text" id="camNewName" value="Team Peer Evaluation" style="display:none;" oninput="camRender()">
+      </div>
+      <div class="cam-row">Points possible: <input type="number" id="camPts" min="0" step="0.5" value="10" oninput="camRender()"></div>
+      <div class="cam-row">Weeks: <select id="camScope" onchange="camRender()"></select></div>
+      <div class="cam-help" style="margin:0;">Each student's score = their average peer rating (all six criteria, from all teammates) as a percent of 5, times the points possible. All groups in this class are included.</div>
+    </div>
+    <div class="card" id="camStep3" style="display:none;">
+      <div class="card-title">3 · Match students to Camino</div>
+      <div class="cam-help">Names are matched by first name automatically. Check the ones left blank or marked in red. Your matches are remembered for this class.</div>
+      <table class="student-table" id="camMap"></table>
+      <div id="camStatus"></div>
+    </div>
+    <div class="card" id="camStep4" style="display:none;">
+      <div class="card-title">4 · Download and import</div>
+      <button class="btn dark" onclick="camDownload()">Download CSV for Camino</button>
+      <div class="cam-help" style="margin-top:0.75rem;">Then in Camino: <b>Grades → Import</b>, choose this file, review the changes Camino shows you, and click <b>Upload</b>. Only the matched students in this one assignment column change; everything else in your gradebook stays as it is.</div>
+    </div>
+  </div>
 </div>
 
 <script src="https://cdnjs.cloudflare.com/ajax/libs/Chart.js/4.4.1/chart.umd.js"></script>
@@ -144,6 +184,16 @@ const CL = ['Contribution','Cooperation','Focus','Role','Communicate','Accuracy'
 const COLORS = ['#1a1a1a','#378ADD','#1D9E75','#D85A30','#7F77DD','#BA7517'];
 
 let allData = {};
+const KEY_STORE = 'peer_eval_read_key';
+function readKey() {
+  let k = '';
+  try { k = localStorage.getItem(KEY_STORE) || ''; } catch(e) {}
+  if (!k) {
+    k = (prompt('Passphrase for the peer-evaluation data (set as READ_KEY in Apps Script):') || '').trim();
+    if (k) { try { localStorage.setItem(KEY_STORE, k); } catch(e) {} }
+  }
+  return k;
+}
 let config;
 try { config = JSON.parse(localStorage.getItem('peer_eval_config_v2')); if(!config) throw 0; } catch(e) {
   config = { classes: [{ id:'c1', className:'Section 1', semester:'Winter 26', groups:[] }], activeClass:'c1' };
@@ -167,8 +217,14 @@ async function loadFromSheets() {
       delete window[callbackName];
       document.body.removeChild(script);
       if (loading) loading.style.display = 'none';
+      if (json && json.status === 'unauthorized') {
+        try { localStorage.removeItem(KEY_STORE); } catch(e) {}
+        alert('The passphrase was not accepted. Please enter it again.');
+        resolve(loadFromSheets());
+        return;
+      }
       if (json && json.status === 'ok' && json.data) {
-        allData = { [activeClassId]: json.data };
+        allData[activeClassId] = json.data;
         try { localStorage.setItem('peer_responses_v2', JSON.stringify(allData)); } catch(e) {}
       }
       populateGroupSelect();
@@ -177,7 +233,10 @@ async function loadFromSheets() {
       resolve();
     };
     
-    script.src = SCRIPT_URL + '?callback=' + callbackName;
+    const cls = config.classes.find(c=>c.id===activeClassId);
+    script.src = SCRIPT_URL + '?callback=' + callbackName
+      + '&key=' + encodeURIComponent(readKey())
+      + (cls && cls.className ? '&cls=' + encodeURIComponent(cls.className) : '');
     script.onerror = function() {
       delete window[callbackName];
       if (loading) loading.style.display = 'none';
@@ -219,6 +278,7 @@ function renderClassTabs() {
 
 function switchClass(id) {
   activeClassId = id;
+  if (!allData[id]) { renderClassTabs(); updateSub(); loadFromSheets(); return; }
   const groups = Object.keys(classData());
   currentGroup = groups[0] || '';
   currentWeek = null;
@@ -445,12 +505,13 @@ function renderComments() {
 }
 
 function showTab(name,el) {
-  ['overview','students','weeks','comments'].forEach(t=>document.getElementById('tab-'+t).style.display=t===name?'':'none');
+  ['overview','students','weeks','comments','camino'].forEach(t=>document.getElementById('tab-'+t).style.display=t===name?'':'none');
   document.querySelectorAll('.tab').forEach(t=>t.classList.remove('active'));
   el.classList.add('active'); currentTab=name;
   if(name==='students'){renderStudentChart();renderStudentTable();}
   if(name==='weeks'){renderWeekTabs();renderWeekSummary();renderWeekChart();}
   if(name==='comments') renderComments();
+  if(name==='camino') camRender();
 }
 
 function importData(e) {
@@ -488,11 +549,180 @@ function exportCSV() {
   a.click();
 }
 
+// ── Camino (Canvas) gradebook export ─────────────────────────
+let cam = null; // { header, rows, pointsRow, fixedIdx, students:[{id,name,cells}] }
+const CAM_FIXED = ['Student','ID','SIS User ID','SIS Login ID','Integration ID','Section'];
+
+function esc(t){ return String(t==null?'':t).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+function parseCSV(text) {
+  text = text.replace(/^\uFEFF/, '');
+  const rows=[]; let row=[], f='', q=false;
+  for (let i=0;i<text.length;i++){
+    const c=text[i];
+    if (q) {
+      if (c==='"') { if (text[i+1]==='"') { f+='"'; i++; } else q=false; }
+      else f+=c;
+    } else if (c==='"') q=true;
+    else if (c===',') { row.push(f); f=''; }
+    else if (c==='\n' || c==='\r') {
+      if (c==='\r' && text[i+1]==='\n') i++;
+      row.push(f); f=''; if (row.some(v=>v!=='')) rows.push(row); row=[];
+    } else f+=c;
+  }
+  row.push(f); if (row.some(v=>v!=='')) rows.push(row);
+  return rows;
+}
+function csvCell(v){ v=String(v==null?'':v); return /[",\n\r]/.test(v)?'"'+v.replace(/"/g,'""')+'"':v; }
+
+function camLoad(e) {
+  const file=e.target.files[0]; if(!file) return;
+  const reader=new FileReader();
+  reader.onload=ev=>{
+    const rows=parseCSV(ev.target.result);
+    const header=rows[0]||[];
+    const iStudent=header.indexOf('Student'), iID=header.indexOf('ID');
+    if (iStudent<0 || iID<0) {
+      document.getElementById('camFileInfo').innerHTML='<div class="cam-warn">This does not look like a Camino gradebook export (no "Student" and "ID" columns). Please use Grades → Export → Export Entire Gradebook.</div>';
+      cam=null; camRender(); return;
+    }
+    const pointsRow=rows.find(r=>(r[iStudent]||'').trim()==='Points Possible')||null;
+    const students=rows.slice(1).filter(r=>{
+      const n=(r[iStudent]||'').trim();
+      return r[iID] && /\d/.test(r[iID]) && n && n!=='Points Possible' && !/^Student,\s*Test$/i.test(n) && n!=='Test Student';
+    }).map(r=>({ id:r[iID], name:r[iStudent].trim(), row:r }));
+    const fixedIdx=CAM_FIXED.map(h=>header.indexOf(h)).filter(i=>i>=0);
+    const assignCols=header.map((h,i)=>({h,i})).filter(o=>/\(\d+\)\s*$/.test(o.h));
+    cam={header,rows,pointsRow,fixedIdx,students,assignCols,iStudent,iID};
+    document.getElementById('camFileInfo').innerHTML=`<div class="cam-ok">${esc(file.name)}: ${students.length} students, ${assignCols.length} assignments found.</div>`;
+    const sel=document.getElementById('camCol');
+    const saved=camPrefs().col;
+    sel.innerHTML=assignCols.map(o=>`<option value="${o.i}"${o.h===saved?' selected':''}>${esc(o.h)}</option>`).join('')
+      +`<option value="new"${(!saved||!assignCols.some(o=>o.h===saved))?' selected':''}>＋ New assignment column…</option>`;
+    camColChange();
+  };
+  reader.readAsText(file);
+}
+
+function camPrefsKey(){ return 'peer_eval_camino_'+activeClassId; }
+function camPrefs(){ try { return JSON.parse(localStorage.getItem(camPrefsKey()))||{map:{}}; } catch(e){ return {map:{}}; } }
+function camSavePrefs(p){ try { localStorage.setItem(camPrefsKey(), JSON.stringify(p)); } catch(e){} }
+
+function camColChange(){
+  const v=document.getElementById('camCol').value;
+  const isNew=v==='new';
+  document.getElementById('camNewName').style.display=isNew?'':'none';
+  if (!isNew && cam && cam.pointsRow) {
+    const pts=parseFloat(cam.pointsRow[+v]);
+    if (!isNaN(pts)) document.getElementById('camPts').value=pts;
+  }
+  const p=camPrefs(); p.col=isNew?null:cam.header[+v]; camSavePrefs(p);
+  camRender();
+}
+
+function camGroupStudents(){
+  const out=[]; const cd=classData();
+  Object.keys(cd).forEach(g=>{
+    const names=new Set(); (cd[g]||[]).forEach(r=>Object.keys(r.ratings||{}).forEach(n=>names.add(n)));
+    [...names].forEach(s=>out.push({group:g, name:s, key:g+'::'+s}));
+  });
+  return out;
+}
+
+function camPercent(group, name, scope){
+  let rs=(classData()[group]||[]);
+  if (scope!=='all') rs=rs.filter(r=>String(r.week)===String(scope));
+  const vals=CK.flatMap(k=>rs.map(r=>r.ratings?.[name]?.[k])).filter(v=>typeof v==='number'||(v!==''&&v!=null&&!isNaN(+v))).map(Number);
+  return vals.length ? vals.reduce((a,b)=>a+b,0)/vals.length/5*100 : null;
+}
+
+function camFirst(canvasName){
+  const n=canvasName.includes(',') ? canvasName.split(',').slice(1).join(',').trim() : canvasName.trim();
+  return (n.split(/\s+/)[0]||'').toLowerCase();
+}
+
+function camAutoMatch(ps, map){
+  ps.forEach(p=>{
+    if (map[p.key]) return;
+    const want=p.name.trim().toLowerCase();
+    let c=cam.students.filter(s=>camFirst(s.name)===want);
+    if (c.length!==1) c=cam.students.filter(s=>s.name.toLowerCase().includes(want) && want.length>=3);
+    if (c.length===1) map[p.key]=c[0].id;
+  });
+}
+
+function camRender(){
+  const show=!!cam;
+  ['camStep2','camStep3','camStep4'].forEach(id=>document.getElementById(id).style.display=show?'':'none');
+  if (!show) return;
+  const scopeSel=document.getElementById('camScope');
+  const allWeeks=[...new Set(Object.values(classData()).flat().map(r=>r.week))].sort((a,b)=>a-b);
+  const cur=scopeSel.value||'all';
+  scopeSel.innerHTML=`<option value="all">All weeks (average)</option>`+allWeeks.map(w=>`<option value="${w}"${String(w)===cur?' selected':''}>Week ${w} only</option>`).join('');
+  if (cur==='all') scopeSel.value='all';
+  const scope=scopeSel.value;
+  const pts=parseFloat(document.getElementById('camPts').value)||0;
+  const p=camPrefs(); const ps=camGroupStudents();
+  camAutoMatch(ps, p.map); camSavePrefs(p);
+  const counts={}; ps.forEach(x=>{ const id=p.map[x.key]; if(id) counts[id]=(counts[id]||0)+1; });
+  const opts=id=>`<option value="">— not matched —</option>`+cam.students.map(s=>`<option value="${esc(s.id)}"${s.id===id?' selected':''}>${esc(s.name)}</option>`).join('');
+  camPs=ps;
+  const rows=ps.map((x,idx)=>{
+    const pct=camPercent(x.group,x.name,scope); const id=p.map[x.key]||'';
+    const dup=id && counts[id]>1;
+    return `<tr><td>${esc(x.group)}</td><td style="font-weight:600;">${esc(x.name)}</td>
+      <td><select class="${dup?'dup':''}" onchange="camSetMap(${idx},this.value)">${opts(id)}</select></td>
+      <td>${pct==null?'—':`<span class="pill ${pillCls(Math.round(pct))}">${Math.round(pct)}%</span>`}</td>
+      <td>${pct==null?'—':(Math.round(pct/100*pts*100)/100)}</td></tr>`;
+  }).join('');
+  document.getElementById('camMap').innerHTML=`<thead><tr><th>Group</th><th>Name in form</th><th>Camino student</th><th>Rating</th><th>Points</th></tr></thead><tbody>${rows||'<tr><td colspan="5" style="color:#aaa;">No peer-evaluation data loaded for this class yet.</td></tr>'}</tbody>`;
+  const unmatched=ps.filter(x=>!p.map[x.key]).length;
+  const dups=Object.values(counts).filter(n=>n>1).length;
+  const missing=cam.students.filter(s=>!Object.values(p.map).includes(s.id)).length;
+  let msg='';
+  if (dups) msg+=`<div class="cam-warn">${dups} Camino student(s) are matched more than once (outlined in red). Fix these before downloading.</div>`;
+  if (unmatched) msg+=`<div class="cam-warn">${unmatched} name(s) from the form are not matched yet. They will be left out of the file.</div>`;
+  if (!dups && !unmatched && ps.length) msg+=`<div class="cam-ok">All ${ps.length} students are matched.${missing?` ${missing} Camino student(s) have no peer-evaluation data and will be left unchanged.`:''}</div>`;
+  document.getElementById('camStatus').innerHTML=msg;
+}
+
+let camPs=[];
+function camSetMap(idx, id){ const key=camPs[idx]?.key; if(!key) return; const p=camPrefs(); if(id) p.map[key]=id; else delete p.map[key]; camSavePrefs(p); camRender(); }
+
+function camDownload(){
+  if (!cam) return;
+  const p=camPrefs(); const ps=camGroupStudents();
+  const counts={}; ps.forEach(x=>{ const id=p.map[x.key]; if(id) counts[id]=(counts[id]||0)+1; });
+  if (Object.values(counts).some(n=>n>1)) { alert('Some Camino students are matched more than once. Please fix the red ones first.'); return; }
+  const colSel=document.getElementById('camCol').value;
+  const colName=colSel==='new' ? (document.getElementById('camNewName').value.trim()||'Team Peer Evaluation') : cam.header[+colSel];
+  const pts=parseFloat(document.getElementById('camPts').value)||0;
+  const scope=document.getElementById('camScope').value;
+  const fixedHeads=cam.fixedIdx.map(i=>cam.header[i]);
+  const lines=[[...fixedHeads, colName].map(csvCell).join(',')];
+  lines.push([...cam.fixedIdx.map(i=>i===cam.iStudent?'    Points Possible':''), pts].map(csvCell).join(','));
+  let n=0;
+  ps.forEach(x=>{
+    const id=p.map[x.key]; if(!id) return;
+    const pct=camPercent(x.group,x.name,scope); if(pct==null) return;
+    const st=cam.students.find(s=>s.id===id); if(!st) return;
+    lines.push([...cam.fixedIdx.map(i=>st.row[i]||''), Math.round(pct/100*pts*100)/100].map(csvCell).join(','));
+    n++;
+  });
+  if (!n) { alert('No matched students with ratings to export.'); return; }
+  const cls=config.classes.find(c=>c.id===activeClassId);
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob(['\uFEFF'+lines.join('\r\n')],{type:'text/csv'}));
+  a.download=`${(cls?.className||'class').replace(/\s*\/\s*/g,' - ').replace(/[^\w\- ]+/g,'').trim()||'class'} peer eval for Camino.csv`;
+  a.click();
+}
+
 function renderAll() {
   renderMetrics(); renderCriteria(); renderCollab();
   if(currentTab==='students'){renderStudentChart();renderStudentTable();}
   if(currentTab==='weeks'){renderWeekTabs();renderWeekSummary();renderWeekChart();}
   if(currentTab==='comments') renderComments();
+  if(currentTab==='camino') camRender();
 }
 
 renderClassTabs();
